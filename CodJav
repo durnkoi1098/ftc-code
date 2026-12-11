@@ -1,0 +1,654 @@
+package org.firstinspires.ftc.teamcode;
+
+import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.hardware.PIDFCoefficients;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
+import com.qualcomm.robotcore.util.ElapsedTime;
+
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
+
+
+
+@TeleOp(name = "CodJava Complete", group = "TeleOp")
+public class CodJav extends OpMode {
+
+    private DcMotorEx[] drive;
+    private DcMotorEx shooter, shooter2, intake;
+    private Servo crservo;
+    private DcMotorEx blocker;
+    private Servo crane;
+    private boolean craneDown, previousL1;
+
+
+    private static final double BLOCKER_MAX_POWER = 0.50;
+    private static final double TRIGGER_DEADZONE = 0.05;
+    private static final DcMotorSimple.Direction BLOCKER_DIRECTION =
+            DcMotorSimple.Direction.FORWARD;
+
+    private static final double CRANE_RANGE_DEG = 180.0;
+    private static final double CRANE_UP_DEG = 90.0;
+    private static final double CRANE_DOWN_DEG = 90.0;
+
+
+    private GoBildaPinpointDriver odo;
+    private boolean odoAvailable;
+    private String odoError = "";
+
+
+    private static final double SERVO_CLOSED = 0.65;
+
+
+    private static final double SERVO_OPEN = 0.0;
+
+
+    private static final double SERVO_OPEN_WAIT_SECONDS = 0.35;
+
+
+    private static final double SERVO_CLOSE_WAIT_SECONDS = 0.35;
+
+
+
+    private static final double SPINUP_SECONDS = 2.9;
+    private static final double TICKS_PER_REV = 28.0;
+
+    private double selectedSpeed = 0.50;
+    private double maxTicksPerSecond;
+
+    private static final double REFERENCE_VOLTAGE = 12.0;
+    private PIDFCoefficients originalPidf1, originalPidf2;
+    private double batteryVoltage = Double.NaN;
+    private double filteredVoltage = Double.NaN;
+    private double voltageScale = 1.0;
+    private double lastVoltageUpdate = -1;
+    private boolean dropMonitorActive;
+    private double readySince = -1;
+    private double maxDrop1, maxDrop2;
+    private double lastDiagnosticTarget = -1;
+    private boolean diagnosticWasRunning;
+
+
+    private static final double INTAKE_POWER = 1.0;
+    private double manualIntakePower = 0;
+
+    private static final double X_POD_SIDEWAYS_MM = 0.0;
+    private static final double Y_POD_FORWARD_MM = 0.0;
+    private static final boolean OFFSETS_MEASURED = false;
+
+    private static final GoBildaPinpointDriver.EncoderDirection
+            X_DIRECTION =
+            GoBildaPinpointDriver.EncoderDirection.FORWARD;
+
+    private static final GoBildaPinpointDriver.EncoderDirection
+            Y_DIRECTION =
+            GoBildaPinpointDriver.EncoderDirection.FORWARD;
+
+
+
+    private boolean emergency;
+    private boolean previousDown, previousUp, previousR1;
+    private boolean previousY, previousA, previousB;
+
+    private enum ShotState {
+        IDLE,
+        SPINUP,
+        OPENING,
+        FEEDING,
+        CLOSING
+    }
+
+    private ShotState shotState = ShotState.IDLE;
+    private final ElapsedTime shotTimer = new ElapsedTime();
+
+    @Override
+    public void init() {
+        drive = new DcMotorEx[] {
+                hardwareMap.get(DcMotorEx.class, "mator1left"),
+                hardwareMap.get(DcMotorEx.class, "matorLeft"),
+                hardwareMap.get(DcMotorEx.class, "mator2right"),
+                hardwareMap.get(DcMotorEx.class, "matorRight")
+        };
+
+        for (int i = 0; i < drive.length; i++) {
+            drive[i].setPower(0);
+            drive[i].setDirection(
+                    i < 2
+                            ? DcMotorSimple.Direction.REVERSE
+                            : DcMotorSimple.Direction.FORWARD
+            );
+            drive[i].setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            drive[i].setZeroPowerBehavior(
+                    DcMotor.ZeroPowerBehavior.BRAKE
+            );
+        }
+
+        shooter = hardwareMap.get(DcMotorEx.class, "shooter");
+        shooter2 = hardwareMap.get(DcMotorEx.class, "shooter2");
+        intake = hardwareMap.get(DcMotorEx.class, "intake");
+        crservo = hardwareMap.get(Servo.class, "crservo");
+        blocker = hardwareMap.get(DcMotorEx.class, "blocker");
+        crane = hardwareMap.get(Servo.class, "crane");
+        blocker.setPower(0);
+        blocker.setDirection(BLOCKER_DIRECTION);
+        blocker.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        blocker.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        crane.setDirection(Servo.Direction.FORWARD);
+
+
+        shooter.setDirection(DcMotorSimple.Direction.FORWARD);
+        shooter2.setDirection(DcMotorSimple.Direction.REVERSE);
+        intake.setDirection(DcMotorSimple.Direction.FORWARD);
+        crservo.setDirection(Servo.Direction.FORWARD);
+
+        stopMotors();
+
+        shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+        shooter2.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+        intake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+
+
+        shooter.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        shooter2.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+
+        maxTicksPerSecond = Math.min(
+                shooter.getMotorType().getAchieveableMaxTicksPerSecond(),
+                shooter2.getMotorType().getAchieveableMaxTicksPerSecond()
+        );
+
+        originalPidf1 = shooter.getPIDFCoefficients(
+                DcMotor.RunMode.RUN_USING_ENCODER);
+        originalPidf2 = shooter2.getPIDFCoefficients(
+                DcMotor.RunMode.RUN_USING_ENCODER);
+        updateVoltageCompensation();
+
+        crservo.setPosition(SERVO_CLOSED);
+
+        try {
+            odo = hardwareMap.get(
+                    GoBildaPinpointDriver.class, "pinpoint"
+            );
+
+            odo.setOffsets(
+                    X_POD_SIDEWAYS_MM,
+                    Y_POD_FORWARD_MM,
+                    DistanceUnit.MM
+            );
+
+            odo.setEncoderResolution(
+                    GoBildaPinpointDriver.GoBildaOdometryPods
+                            .goBILDA_4_BAR_POD
+            );
+
+            odo.setEncoderDirections(X_DIRECTION, Y_DIRECTION);
+            odo.resetPosAndIMU();
+            odoAvailable = true;
+
+        } catch (RuntimeException e) {
+            odoAvailable = false;
+            odoError = e.toString();
+        }
+
+        telemetry.addLine("Keep robot still during IMU calibration");
+        telemetry.addLine("Y: collect | A: intake OFF | B: reverse");
+        telemetry.addLine("R1: shoot | DOWN / UP: speed");
+        telemetry.update();
+    }
+
+    @Override
+    public void init_loop() {
+        stopMotors();
+        addOdometryTelemetry();
+        telemetry.update();
+    }
+
+    @Override
+    public void start() {
+        lastVoltageUpdate = -1;
+        emergency = false;
+        shotState = ShotState.IDLE;
+        manualIntakePower = 0;
+
+        previousDown = gamepad1.dpad_down;
+        previousUp = gamepad1.dpad_up;
+        previousR1 = gamepad1.right_bumper;
+        previousY = gamepad1.y;
+        previousA = gamepad1.a;
+        previousB = gamepad1.b;
+        previousL1 = gamepad1.left_bumper;
+        craneDown = false;
+        commandCrane();
+
+        shotTimer.reset();
+        stopMotors();
+        crservo.setPosition(SERVO_CLOSED);
+    }
+
+    @Override
+    public void loop() {
+        if (gamepad1.back && gamepad1.start) {
+            emergency = true;
+        }
+
+        if (emergency) {
+            manualIntakePower = 0;
+            stopMotors();
+
+            telemetry.addLine("E-STOP: restart OpMode");
+            telemetry.update();
+            return;
+        }
+
+        if (lastVoltageUpdate < 0
+                || getRuntime() - lastVoltageUpdate >= 0.20) {
+            updateVoltageCompensation();
+            lastVoltageUpdate = getRuntime();
+        }
+
+        updateDrive();
+        updateShooterAndIntake();
+        updateBlockerAndCrane();
+
+        telemetry.addData("Shot state", shotState);
+        telemetry.addData(
+                "Shooter speed", "%.0f%%", selectedSpeed * 100
+        );
+
+        boolean running =
+                shotState == ShotState.SPINUP
+                        || shotState == ShotState.OPENING
+                        || shotState == ShotState.FEEDING;
+
+        telemetry.addData(
+                "Target RPM",
+                "%.0f",
+                running
+                        ? selectedSpeed * maxTicksPerSecond
+                          * 60.0 / TICKS_PER_REV
+                        : 0.0
+        );
+
+        telemetry.addData(
+                "Shooter 1 RPM", "%.0f",
+                shooter.getVelocity() * 60.0 / TICKS_PER_REV
+        );
+
+        telemetry.addData(
+                "Shooter 2 RPM", "%.0f",
+                shooter2.getVelocity() * 60.0 / TICKS_PER_REV
+        );
+
+        addShooterDiagnostics(running);
+
+        telemetry.addData(
+                "Servo commanded position", "%.2f",
+                crservo.getPosition()
+        );
+
+        telemetry.addData(
+                "Intake power", "%.1f", intake.getPower()
+        );
+
+        if (shotState == ShotState.SPINUP) {
+            telemetry.addData(
+                    "Wait seconds", "%.2f",
+                    Math.max(
+                            0,
+                            SPINUP_SECONDS - shotTimer.seconds()
+                    )
+            );
+        }
+
+        if (!validShooterConfig()) {
+            telemetry.addLine("CHECK SHOOTER MOTOR CONFIGURATION");
+        }
+
+        addOdometryTelemetry();
+
+        telemetry.addLine("Y: collect | A: intake OFF | B: reverse");
+        telemetry.addLine("Hold R1: shoot | Release: close");
+        telemetry.addLine("DOWN: -2% | UP: +2%");
+        telemetry.addLine("R2/L2: blocker forward/reverse | L1: crane toggle");
+        telemetry.addData("Blocker power", "%.2f", blocker.getPower());
+        telemetry.addData("Crane requested", craneDown ? "DOWN" : "UP");
+        telemetry.addData("Crane nominal command deg", "%.1f",
+                craneDown ? CRANE_DOWN_DEG : CRANE_UP_DEG);
+        if (CRANE_UP_DEG == CRANE_DOWN_DEG) {
+            telemetry.addLine("SET CRANE_UP_DEG / CRANE_DOWN_DEG: endpoints equal");
+        }
+        telemetry.addLine("BACK + START: E-STOP");
+        telemetry.update();
+    }
+
+    private void updateBlockerAndCrane() {
+        blocker.setPower(blockerPower(gamepad2.right_trigger, gamepad2.left_trigger));
+        boolean l1 = gamepad2.left_bumper;
+        if (l1 && !previousL1) {
+            craneDown = !craneDown;
+            commandCrane();
+        }
+        previousL1 = l1;
+    }
+
+    private static double blockerPower(double r2, double l2) {
+        boolean forward = r2 > TRIGGER_DEADZONE;
+        boolean reverse = l2 > TRIGGER_DEADZONE;
+        if (forward == reverse) return 0.0;
+        return BLOCKER_MAX_POWER * (forward ? r2 : -l2);
+    }
+
+    private void commandCrane() {
+        double degrees = craneDown ? CRANE_DOWN_DEG : CRANE_UP_DEG;
+        double position = degrees / CRANE_RANGE_DEG;
+        crane.setPosition(Math.max(0.0, Math.min(1.0, position)));
+    }
+
+    private void updateDrive() {
+        double y = shaped(gamepad1.left_stick_y) * -1.0;
+        double x = shaped(gamepad1.left_stick_x);
+        double turn = shaped(gamepad1.right_stick_x);
+
+        double[] powers = {
+                y + x + turn,
+                y - x + turn,
+                y - x - turn,
+                y + x - turn
+        };
+
+        double max = 1.0;
+
+        for (double power : powers) {
+            max = Math.max(max, Math.abs(power));
+        }
+
+        for (int i = 0; i < drive.length; i++) {
+            drive[i].setPower(powers[i] / max);
+        }
+    }
+
+    private static double shaped(double input) {
+        if (Math.abs(input) <= 0.05) {
+            return 0;
+        }
+
+        double value = (Math.abs(input) - 0.05) / 0.95;
+        return Math.copySign(value, input);
+    }
+
+    private boolean validShooterConfig() {
+        return maxTicksPerSecond > 0
+                && Double.isFinite(maxTicksPerSecond);
+    }
+
+    private void updateShooterAndIntake() {
+        if (gamepad1.dpad_down && !previousDown) {
+            selectedSpeed = Math.max(0.10, selectedSpeed - 0.02);
+        }
+
+        if (gamepad1.dpad_up && !previousUp) {
+            selectedSpeed = Math.min(0.90, selectedSpeed + 0.02);
+        }
+
+        previousDown = gamepad1.dpad_down;
+        previousUp = gamepad1.dpad_up;
+
+        boolean yPressed = gamepad1.y && !previousY;
+        boolean aPressed = gamepad1.a && !previousA;
+        boolean bPressed = gamepad1.b && !previousB;
+
+        previousY = gamepad1.y;
+        previousA = gamepad1.a;
+        previousB = gamepad1.b;
+
+        boolean r1 = gamepad1.right_bumper;
+        boolean r1Pressed = r1 && !previousR1;
+        previousR1 = r1;
+
+
+        if (shotState == ShotState.IDLE) {
+            if (yPressed) {
+                manualIntakePower = INTAKE_POWER;
+            }
+
+            if (bPressed) {
+                manualIntakePower = -INTAKE_POWER;
+            }
+
+            if (aPressed) {
+                manualIntakePower = 0;
+            }
+        }
+
+        if (!r1) {
+            if (shotState == ShotState.SPINUP) {
+                manualIntakePower = 0;
+                shotState = ShotState.IDLE;
+
+            } else if (shotState == ShotState.OPENING
+                    || shotState == ShotState.FEEDING) {
+                manualIntakePower = 0;
+                shotState = ShotState.CLOSING;
+                shotTimer.reset();
+            }
+        }
+
+        switch (shotState) {
+            case IDLE:
+                if (r1Pressed && validShooterConfig()) {
+                    manualIntakePower = 0;
+                    shotState = ShotState.SPINUP;
+                    shotTimer.reset();
+                }
+                break;
+
+            case SPINUP:
+                if (shotTimer.seconds() >= SPINUP_SECONDS) {
+                    shotState = ShotState.OPENING;
+                    shotTimer.reset();
+                }
+                break;
+
+            case OPENING:
+                if (shotTimer.seconds() >= SERVO_OPEN_WAIT_SECONDS) {
+                    shotState = ShotState.FEEDING;
+                }
+                break;
+
+            case FEEDING:
+                break;
+
+            case CLOSING:
+                if (shotTimer.seconds() >= SERVO_CLOSE_WAIT_SECONDS) {
+                    shotState = ShotState.IDLE;
+                }
+                break;
+        }
+
+        boolean shooterRunning =
+                shotState == ShotState.SPINUP
+                        || shotState == ShotState.OPENING
+                        || shotState == ShotState.FEEDING;
+
+        if (shooterRunning) {
+            double target = selectedSpeed * maxTicksPerSecond;
+            shooter.setVelocity(target);
+            shooter2.setVelocity(target);
+        } else {
+            shooter.setPower(0);
+            shooter2.setPower(0);
+        }
+
+        if (shotState == ShotState.FEEDING) {
+            intake.setPower(INTAKE_POWER);
+        } else if (shotState == ShotState.IDLE) {
+            intake.setPower(manualIntakePower);
+        } else {
+            intake.setPower(0);
+        }
+
+
+        if (shotState == ShotState.OPENING
+                || shotState == ShotState.FEEDING) {
+            crservo.setPosition(SERVO_OPEN);
+        } else {
+            crservo.setPosition(SERVO_CLOSED);
+        }
+    }
+
+    private void updateVoltageCompensation() {
+        double voltage = Double.POSITIVE_INFINITY;
+        for (VoltageSensor sensor : hardwareMap.voltageSensor) {
+            double value = sensor.getVoltage();
+            if (value > 0 && Double.isFinite(value)) {
+                voltage = Math.min(voltage, value);
+            }
+        }
+        batteryVoltage = Double.isFinite(voltage) ? voltage : Double.NaN;
+        if (Double.isFinite(batteryVoltage)) {
+            filteredVoltage = Double.isFinite(filteredVoltage)
+                    ? 0.7 * filteredVoltage + 0.3 * batteryVoltage
+                    : batteryVoltage;
+            voltageScale = Math.max(0.80, Math.min(1.30,
+                    REFERENCE_VOLTAGE / filteredVoltage));
+        } else {
+            filteredVoltage = Double.NaN;
+            voltageScale = 1.0;
+        }
+
+        shooter.setVelocityPIDFCoefficients(
+                originalPidf1.p, originalPidf1.i, originalPidf1.d,
+                originalPidf1.f * voltageScale);
+        shooter2.setVelocityPIDFCoefficients(
+                originalPidf2.p, originalPidf2.i, originalPidf2.d,
+                originalPidf2.f * voltageScale);
+    }
+
+    private void addShooterDiagnostics(boolean running) {
+        double target = selectedSpeed * maxTicksPerSecond;
+        double v1 = shooter.getVelocity();
+        double v2 = shooter2.getVelocity();
+        boolean nearTarget = validShooterConfig()
+                && Math.abs(target - v1) <= target * 0.03
+                && Math.abs(target - v2) <= target * 0.03;
+
+        if (running && (!diagnosticWasRunning
+                || Math.abs(target - lastDiagnosticTarget) > 0.001)) {
+            maxDrop1 = 0;
+            maxDrop2 = 0;
+            readySince = -1;
+            dropMonitorActive = false;
+        }
+        if (!running) {
+            readySince = -1;
+            dropMonitorActive = false;
+        } else {
+            if (!dropMonitorActive) {
+                if (nearTarget) {
+                    if (readySince < 0) readySince = getRuntime();
+                    if (getRuntime() - readySince >= 0.20) {
+                        dropMonitorActive = true;
+                    }
+                } else {
+                    readySince = -1;
+                }
+            }
+            if (dropMonitorActive) {
+                maxDrop1 = Math.max(maxDrop1,
+                        Math.max(0, target - v1) * 60.0 / TICKS_PER_REV);
+                maxDrop2 = Math.max(maxDrop2,
+                        Math.max(0, target - v2) * 60.0 / TICKS_PER_REV);
+            }
+        }
+        diagnosticWasRunning = running;
+        lastDiagnosticTarget = target;
+
+        if (Double.isFinite(batteryVoltage)) {
+            telemetry.addData("Battery", "%.2f V", batteryVoltage);
+        } else {
+            telemetry.addLine("Battery sensor unavailable; F scale = 1");
+        }
+        telemetry.addData("F voltage scale", "%.3f", voltageScale);
+        telemetry.addData("Speed status", !running ? "STOPPED"
+                : (v1 < 0 || v2 < 0) ? "CHECK ENCODER DIRECTION"
+                : nearTarget ? "AT TARGET" : "ADJUSTING / RECOVERING");
+        telemetry.addData("RPM error 1", "%.0f", running
+                ? (target - v1) * 60.0 / TICKS_PER_REV : 0);
+        telemetry.addData("RPM error 2", "%.0f", running
+                ? (target - v2) * 60.0 / TICKS_PER_REV : 0);
+        telemetry.addData("Max drop 1 RPM", "%.0f", maxDrop1);
+        telemetry.addData("Max drop 2 RPM", "%.0f", maxDrop2);
+        telemetry.addData("Drop monitor",
+                dropMonitorActive ? "ACTIVE" : "WAITING / LAST RESULT");
+    }
+
+    private void addOdometryTelemetry() {
+        if (!odoAvailable) {
+            telemetry.addData("Pinpoint unavailable", odoError);
+            return;
+        }
+
+        try {
+            odo.update();
+            Pose2D pose = odo.getPosition();
+
+            telemetry.addData("Pinpoint", odo.getDeviceStatus());
+            telemetry.addData(
+                    "X (cm)", "%.1f", pose.getX(DistanceUnit.CM)
+            );
+            telemetry.addData(
+                    "Y (cm)", "%.1f", pose.getY(DistanceUnit.CM)
+            );
+            telemetry.addData(
+                    "Heading (deg)", "%.1f",
+                    pose.getHeading(AngleUnit.DEGREES)
+            );
+
+            if (!OFFSETS_MEASURED) {
+                telemetry.addLine(
+                        "Offsets unmeasured: X/Y provisional"
+                );
+            }
+
+        } catch (RuntimeException e) {
+            odoAvailable = false;
+            odoError = e.toString();
+            telemetry.addData("Pinpoint unavailable", odoError);
+        }
+    }
+
+    private void stopMotors() {
+        if (drive != null) {
+            for (DcMotorEx motor : drive) {
+                if (motor != null) {
+                    motor.setPower(0);
+                }
+            }
+        }
+
+        if (shooter != null) shooter.setPower(0);
+        if (shooter2 != null) shooter2.setPower(0);
+        if (intake != null) intake.setPower(0);
+        if (blocker != null) blocker.setPower(0);
+    }
+
+    @Override
+    public void stop() {
+        stopMotors();
+        if (originalPidf1 != null) {
+            shooter.setPIDFCoefficients(
+                    DcMotor.RunMode.RUN_USING_ENCODER, originalPidf1);
+        }
+        if (originalPidf2 != null) {
+            shooter2.setPIDFCoefficients(
+                    DcMotor.RunMode.RUN_USING_ENCODER, originalPidf2);
+        }
+
+    }
+}
